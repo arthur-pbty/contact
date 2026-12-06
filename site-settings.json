@@ -1,0 +1,12 @@
+{
+  "site_url": "https://contact.arthurp.fr",
+  "card": {
+    "kicker": "CONTACT  /  ÉCRIVEZ-MOI",
+    "badge": "UN MESSAGE  +  UNE RÉPONSE",
+    "d1": "Une question, un projet,",
+    "d2": "une collaboration ? Écrivez-moi.",
+    "foot": "CONTACT  •  FORMULAIRE  •  E-MAIL",
+    "code1": "$ mail contact@",
+    "code2": "voile / rust / homelab"
+  }
+}
