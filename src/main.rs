@@ -23,6 +23,22 @@ use std::{
 
 static DIST: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/dist");
 
+/// URLs publiques des pages, en français puis en anglais (sous /en/).
+const PAGES: [&str; 10] = [
+    "/", "/mentions-legales", "/confidentialite", "/merci", "/oups",
+    "/en/", "/en/legal-notice", "/en/privacy", "/en/thanks", "/en/oops",
+];
+
+/// Le mode maintenance remplace les pages (dans les deux langues) par la page 503 ; les assets restent servis.
+fn maintenance_blocks(path: &str, enabled: bool) -> bool {
+    enabled && PAGES.contains(&path)
+}
+
+/// Une adresse sous /en/ reçoit les pages d'erreur en anglais.
+fn is_english(path: &str) -> bool {
+    path == "/en" || path.starts_with("/en/")
+}
+
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 #[tokio::main]
@@ -86,6 +102,11 @@ fn canonical_redirect(path: &str) -> Option<&'static str> {
         "/confidentialite.html" | "/confidentialite/" => Some("/confidentialite"),
         "/merci.html" | "/merci/" => Some("/merci"),
         "/oups.html" | "/oups/" => Some("/oups"),
+        "/en" | "/en/index.html" => Some("/en/"),
+        "/en/legal-notice.html" | "/en/legal-notice/" => Some("/en/legal-notice"),
+        "/en/privacy.html" | "/en/privacy/" => Some("/en/privacy"),
+        "/en/thanks.html" | "/en/thanks/" => Some("/en/thanks"),
+        "/en/oops.html" | "/en/oops/" => Some("/en/oops"),
         _ => None,
     }
 }
@@ -107,6 +128,11 @@ fn public_asset_path(path: &str) -> &str {
         "/confidentialite" => "confidentialite.html",
         "/merci" => "merci.html",
         "/oups" => "oups.html",
+        "/en/" => "en/index.html",
+        "/en/legal-notice" => "en/legal-notice.html",
+        "/en/privacy" => "en/privacy.html",
+        "/en/thanks" => "en/thanks.html",
+        "/en/oops" => "en/oops.html",
         _ => path.trim_start_matches('/'),
     }
 }
@@ -172,6 +198,9 @@ struct Message {
     /// Champ piège invisible : un humain le laisse vide.
     #[serde(default)]
     site: String,
+    /// « en » quand le message vient de la version anglaise (champ caché du formulaire).
+    #[serde(default)]
+    lang: String,
 }
 
 impl Message {
@@ -216,22 +245,24 @@ fn ip_client(headers: &HeaderMap) -> String {
 }
 
 async fn envoyer(State(state): State<Arc<AppState>>, headers: HeaderMap, Form(message): Form<Message>) -> Response {
+    let english = message.lang == "en";
+    let (merci, oups) = if english { ("/en/thanks", "/en/oops") } else { ("/merci", "/oups") };
     // Refuser les envois depuis un autre site (le navigateur fournit Origin sur un POST).
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         if origin != state.allowed_origin {
-            return see_other("/oups");
+            return see_other(oups);
         }
     }
     // Robot : on fait comme si tout allait bien, sans rien enregistrer.
     if !message.site.is_empty() {
-        return see_other("/merci");
+        return see_other(merci);
     }
     let Some(message) = message.nettoyer() else {
-        return see_other("/oups");
+        return see_other(oups);
     };
     let ip = ip_client(&headers);
     if !state.autoriser(&ip) {
-        return see_other("/oups");
+        return see_other(oups);
     }
 
     let recu = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -242,6 +273,7 @@ async fn envoyer(State(state): State<Arc<AppState>>, headers: HeaderMap, Form(me
         "sujet": message.sujet,
         "message": message.message,
         "ip": ip,
+        "langue": if english { "en" } else { "fr" },
     });
     let chemin = state.data_dir.join("messages.jsonl");
     let ecrit = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -251,13 +283,14 @@ async fn envoyer(State(state): State<Arc<AppState>>, headers: HeaderMap, Form(me
     .await;
     if !matches!(ecrit, Ok(Ok(()))) {
         eprintln!("Impossible d'enregistrer un message : {ecrit:?}");
-        return see_other("/oups");
+        return see_other(oups);
     }
 
     if let Some(url) = state.webhook.clone() {
         let client = state.client.clone();
         let mut texte = format!(
-            "**Nouveau message** — <t:{recu}:f>\n**De :** {} <{}>\n**Sujet :** {}\n\n{}",
+            "**Nouveau message**{} — <t:{recu}:f>\n**De :** {} <{}>\n**Sujet :** {}\n\n{}",
+            if english { " (version anglaise)" } else { "" },
             message.nom,
             message.email,
             if message.sujet.is_empty() { "(aucun)" } else { &message.sujet },
@@ -273,15 +306,20 @@ async fn envoyer(State(state): State<Arc<AppState>>, headers: HeaderMap, Form(me
             }
         });
     }
-    see_other("/merci")
+    see_other(merci)
 }
 
 /// Retourne la page magazine correspondant au code, avec son statut HTTP réel.
 /// Une réponse d'erreur ne doit pas être mise en cache par le navigateur.
-fn error_page(status: StatusCode, head_only: bool) -> Response {
-    let filename = format!("errors/{}.html", status.as_u16());
+fn error_page(status: StatusCode, head_only: bool, english: bool) -> Response {
+    let filename = if english {
+        format!("errors/en/{}.html", status.as_u16())
+    } else {
+        format!("errors/{}.html", status.as_u16())
+    };
     let (body, content_type) = match DIST.get_file(&filename) {
         Some(file) => (file.contents(), "text/html; charset=utf-8"),
+        None if english => ("The site is temporarily unavailable.\n".as_bytes(), "text/plain; charset=utf-8"),
         None => ("Le site est momentanément indisponible.\n".as_bytes(), "text/plain; charset=utf-8"),
     };
     let mut response = Response::new(if head_only { Body::empty() } else { Body::from(body) });
@@ -290,6 +328,7 @@ fn error_page(status: StatusCode, head_only: bool) -> Response {
     common_headers(headers);
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::CONTENT_LANGUAGE, HeaderValue::from_static(if english { "en" } else { "fr" }));
     headers.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&body.len().to_string()).expect("valid length"));
     if status == StatusCode::METHOD_NOT_ALLOWED {
@@ -315,21 +354,20 @@ fn mime(path: &str) -> String {
 
 async fn serve_asset(request: Request<Body>) -> Response {
     let head_only = request.method() == Method::HEAD;
+    let request_path = request.uri().path();
+    let english = is_english(request_path);
     if request.method() != Method::GET && !head_only {
-        return error_page(StatusCode::METHOD_NOT_ALLOWED, false);
+        return error_page(StatusCode::METHOD_NOT_ALLOWED, false, english);
     }
 
-    let request_path = request.uri().path();
     // Un mode maintenance optionnel permet de présenter une vraie page 503.
     // Les assets /assets/ et le favicon restent accessibles pour son style.
-    if matches!(request_path, "/" | "/mentions-legales" | "/confidentialite" | "/merci" | "/oups")
-        && env::var("MAINTENANCE_MODE").as_deref() == Ok("1")
-    {
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, head_only);
+    if maintenance_blocks(request_path, env::var("MAINTENANCE_MODE").as_deref() == Ok("1")) {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, head_only, english);
     }
     // Les pages d'erreur internes ne sont jamais des URLs publiques.
     if request_path.starts_with("/errors/") {
-        return error_page(StatusCode::FORBIDDEN, head_only);
+        return error_page(StatusCode::FORBIDDEN, head_only, english);
     }
     if let Some(canonical) = canonical_redirect(request_path) {
         return redirect_to(canonical);
@@ -339,7 +377,7 @@ async fn serve_asset(request: Request<Body>) -> Response {
     // Les pages .html sont servies seulement depuis leurs URLs propres.
     let path = public_asset_path(request_path);
     if path.starts_with('.') || path.contains("..") || path.ends_with(".br") || path.ends_with(".gz") {
-        return error_page(StatusCode::FORBIDDEN, head_only);
+        return error_page(StatusCode::FORBIDDEN, head_only, english);
     }
     if path.is_empty()
         || path.contains("..")
@@ -347,18 +385,18 @@ async fn serve_asset(request: Request<Body>) -> Response {
         || path.contains('%')
         || !path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
     {
-        return error_page(StatusCode::NOT_FOUND, head_only);
+        return error_page(StatusCode::NOT_FOUND, head_only, english);
     }
 
     let Some(file) = DIST.get_file(path) else {
         // Une page principale absente du binaire est une erreur interne,
         // contrairement à une URL inconnue (404).
-        let status = if matches!(request_path, "/" | "/mentions-legales" | "/confidentialite" | "/merci" | "/oups") {
+        let status = if PAGES.contains(&request_path) {
             StatusCode::INTERNAL_SERVER_ERROR
         } else {
             StatusCode::NOT_FOUND
         };
-        return error_page(status, head_only);
+        return error_page(status, head_only, english);
     };
     // Ne jamais exposer directement les fichiers intermédiaires compressés.
     let accepts = request.headers().get(header::ACCEPT_ENCODING)
@@ -401,6 +439,9 @@ async fn serve_asset(request: Request<Body>) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
     } else if path.ends_with(".html") || path == "robots.txt" || path == "sitemap.xml" {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=0, must-revalidate"));
+        if path.ends_with(".html") {
+            headers.insert(header::CONTENT_LANGUAGE, HeaderValue::from_static(if path.starts_with("en/") { "en" } else { "fr" }));
+        }
     } else {
         // Photos / logos / favicon remplacés sous le même nom.
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
@@ -417,7 +458,7 @@ async fn serve_asset(request: Request<Body>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_encoding, canonical_redirect, public_asset_path, serve_asset, error_page, AppState, Message, MAX_PAR_FENETRE};
+    use super::{accepts_encoding, canonical_redirect, error_page, is_english, maintenance_blocks, public_asset_path, serve_asset, AppState, Message, DIST, MAX_PAR_FENETRE};
     use axum::{body::Body, http::{header, Request, StatusCode}};
     #[test]
     fn respects_encoding_qvalues() {
@@ -439,7 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn pages_respond_under_clean_urls() {
-        for path in ["/", "/mentions-legales", "/confidentialite"] {
+        for path in ["/", "/mentions-legales", "/confidentialite", "/merci", "/oups", "/en/", "/en/legal-notice", "/en/privacy", "/en/thanks", "/en/oops"] {
             let request = Request::builder().uri(path).body(Body::empty()).unwrap();
             let response = serve_asset(request).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -455,6 +496,12 @@ mod tests {
             ("/confidentialite.html", "/confidentialite"),
             ("/mentions-legales/", "/mentions-legales"),
             ("/confidentialite/", "/confidentialite"),
+            ("/en", "/en/"),
+            ("/en/index.html", "/en/"),
+            ("/en/legal-notice/", "/en/legal-notice"),
+            ("/en/privacy.html", "/en/privacy"),
+            ("/en/thanks.html", "/en/thanks"),
+            ("/en/oops/", "/en/oops"),
         ] {
             let request = Request::builder().uri(old).body(Body::empty()).unwrap();
             let response = serve_asset(request).await;
@@ -490,6 +537,7 @@ mod tests {
             ("/robots.txt", "text/plain"),
             ("/sitemap.xml", "application/xml"),
             ("/og/card.jpg", "image/jpeg"),
+            ("/og/card-en.jpg", "image/jpeg"),
         ] {
             let req = Request::builder().uri(path).body(Body::empty()).unwrap();
             let res = serve_asset(req).await;
@@ -499,7 +547,7 @@ mod tests {
     }
 
     fn msg(nom: &str, email: &str, message: &str) -> Message {
-        Message { nom: nom.into(), email: email.into(), sujet: String::new(), message: message.into(), site: String::new() }
+        Message { nom: nom.into(), email: email.into(), sujet: String::new(), message: message.into(), site: String::new(), lang: String::new() }
     }
 
     #[test]
@@ -526,11 +574,86 @@ mod tests {
     #[test]
     fn server_error_pages_are_packaged() {
         for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::SERVICE_UNAVAILABLE] {
-            let response = error_page(status, false);
+            let response = error_page(status, false, false);
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
         }
     }
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
 
+    #[tokio::test]
+    async fn pages_announce_their_language() {
+        for (path, lang) in [("/", "fr"), ("/confidentialite", "fr"), ("/en/", "en"), ("/en/privacy", "en")] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = serve_asset(request).await;
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang, "{path}");
+            assert!(body_text(response).await.contains(&format!("<html lang=\"{lang}\">")), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_under_en_are_in_english() {
+        let request = Request::builder().uri("/en/page-inexistante").body(Body::empty()).unwrap();
+        let response = serve_asset(request).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+        let body = body_text(response).await;
+        assert!(body.contains("<html lang=\"en\">") && body.contains("Page not found"));
+
+        let request = Request::builder().uri("/page-inexistante").body(Body::empty()).unwrap();
+        let body = body_text(serve_asset(request).await).await;
+        assert!(body.contains("<html lang=\"fr\">") && body.contains("Page introuvable"));
+
+        let request = Request::builder().method("POST").uri("/en/").body(Body::empty()).unwrap();
+        let response = serve_asset(request).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+    }
+
+    #[test]
+    fn english_detection_and_packaged_error_pages() {
+        assert!(is_english("/en") && is_english("/en/") && is_english("/en/privacy"));
+        assert!(!is_english("/") && !is_english("/english") && !is_english("/mentions-legales"));
+        for code in [403, 404, 405, 500, 503] {
+            assert!(DIST.get_file(format!("errors/en/{code}.html")).is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn maintenance_covers_both_languages() {
+        for path in ["/", "/mentions-legales", "/confidentialite", "/merci", "/oups", "/en/", "/en/legal-notice", "/en/privacy", "/en/thanks", "/en/oops"] {
+            assert!(maintenance_blocks(path, true), "{path}");
+            assert!(!maintenance_blocks(path, false), "{path}");
+        }
+        for path in ["/assets/site.css", "/favicon.ico", "/og/card-en.jpg", "/healthz"] {
+            assert!(!maintenance_blocks(path, true), "{path}");
+        }
+    }
+
+    async fn redirection_apres_envoi(message: Message) -> String {
+        let state = std::sync::Arc::new(AppState::from_env());
+        let response = super::envoyer(axum::extract::State(state), axum::http::HeaderMap::new(), axum::Form(message)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response.headers()[header::LOCATION].to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn le_formulaire_anglais_renvoie_vers_les_pages_anglaises() {
+        // Robot (champ piège rempli) : page de remerciement, rien n'est enregistré.
+        let mut robot = msg("Bot", "a@b.fr", "Un message assez long.");
+        robot.site = "spam".into();
+        assert_eq!(redirection_apres_envoi(robot).await, "/merci");
+        let mut robot = msg("Bot", "a@b.fr", "A long enough message.");
+        robot.site = "spam".into();
+        robot.lang = "en".into();
+        assert_eq!(redirection_apres_envoi(robot).await, "/en/thanks");
+        // Message invalide : page d'erreur dans la langue du formulaire.
+        assert_eq!(redirection_apres_envoi(msg("", "a@b.fr", "court")).await, "/oups");
+        let mut invalide = msg("", "a@b.fr", "short");
+        invalide.lang = "en".into();
+        assert_eq!(redirection_apres_envoi(invalide).await, "/en/oops");
+    }
 }
-

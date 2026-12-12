@@ -8,5 +8,14 @@
     "foot": "CONTACT  •  FORMULAIRE  •  E-MAIL",
     "code1": "$ mail contact@",
     "code2": "voile / rust / homelab"
+  },
+  "card_en": {
+    "kicker": "CONTACT  /  WRITE TO ME",
+    "badge": "ONE MESSAGE  +  ONE REPLY",
+    "d1": "A question, a project,",
+    "d2": "a collaboration? Write to me.",
+    "foot": "CONTACT  •  FORM  •  EMAIL",
+    "code1": "$ mail contact@",
+    "code2": "sailing / rust / homelab"
   }
 }
