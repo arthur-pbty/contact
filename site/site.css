@@ -136,6 +136,8 @@ button:hover{background:var(--blue-dark);transform:translateY(-2px)}
 @media screen and (max-width:820px){.brand{padding-block:10px}.vers-mes-sites,.lang-switch{padding:10px}}
 @media screen and (max-width:380px){.topbar{padding:0 12px;gap:8px}.brand{font-size:15px}.topbar-actions{gap:2px}.vers-mes-sites{letter-spacing:0;padding-inline:8px}}
 @media screen{.index-mark,.page-meta span:last-child{white-space:nowrap}}
+@media screen{.cover-issue>span:first-child{white-space:nowrap}.cover-issue>span:last-child{text-wrap:balance}}
+@media screen and (max-width:480px){.cover-issue{gap:14px;letter-spacing:.06em}}
 
 /* Texte agrandi (accessibilité) : l'en-tête et le message de langue passent à la ligne au lieu de sortir de l'écran */
 @media screen{
